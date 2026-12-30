@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -12,7 +11,7 @@ from PIL import Image, UnidentifiedImageError
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 
-from .audit import combine, filter_nudenet
+from .images import decode_image
 from .models import ModelBundle
 from .schemas import AuditResponse, HealthResponse, Scores
 
@@ -74,9 +73,7 @@ async def audit_image(request: Request, file: UploadFile = File(...)) -> AuditRe
         )
 
     try:
-        image = Image.open(io.BytesIO(image_bytes))
-        image.load()
-        image = image.convert("RGB")
+        image = decode_image(image_bytes)
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError, ValueError) as exc:
         logger.warning("图片解析失败 filename=%s err=%s", file.filename, exc)
         raise HTTPException(status_code=400, detail=f"图片损坏或格式无法识别: {exc}")
@@ -85,22 +82,10 @@ async def audit_image(request: Request, file: UploadFile = File(...)) -> AuditRe
     t0 = time.perf_counter()
 
     try:
-        falc = bundle.falconsai_classify(image)
-        marqo = bundle.marqo_classify(image)
-        luke = bundle.luke_classify(image)
-        nude_detections = bundle.nudenet_detect(image_bytes)
+        result = bundle.audit(image)
     except Exception as exc:
         logger.warning("模型推理失败 filename=%s err=%s", file.filename, exc)
         raise HTTPException(status_code=400, detail=f"图片无法被模型解析: {exc}")
-    nude_top, nude_labels = filter_nudenet(nude_detections)
-
-    result = combine(
-        falc_nsfw=falc.get("nsfw", 0.0),
-        marqo_nsfw=marqo.get("nsfw", 0.0),
-        nude_top_score=nude_top,
-        nude_labels=nude_labels,
-        luke_scores=luke,
-    )
 
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
     logger.info(

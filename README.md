@@ -1,6 +1,6 @@
 # NSFW Image Audit API
 
-基于 **Falconsai / Marqo / NudeNet / LukeJacob2023** 四个模型**投票**判定的图片内容审计 HTTP API。每个模型贡献一票，**≥ 2 票才判 NSFW**，单点误报会被其他模型否决。
+仅对模型判为明确色情的图片报警，包括真人和动漫。模型无法核实年龄或准确判断医疗、艺术等语境。
 
 ## 模型说明
 
@@ -15,22 +15,13 @@
 
 ## 判定逻辑
 
-参考 `app/audit.py:combine`：
+四个模型共用按 EXIF 方向校正的 8 位 RGB 图片，透明区域合成到白底。以下条件必须同时成立才返回 NSFW（见 `app/audit.py`）。
 
-```
-vote 1: Falconsai nsfw           ≥ NSFW_THRESHOLD
-vote 2: Marqo nsfw               ≥ NSFW_THRESHOLD
-vote 3: NudeNet 暴露部位         有任一框 ≥ NUDENET_DETECT_THRESHOLD（限于 EXPOSED 集）
-vote 4: Luke hentai+porn+sexy 之和 ≥ LUKE_THRESHOLD
+1. NudeNet 至少检出一个指定暴露部位，分数达到 NUDENET_DETECT_THRESHOLD。
+2. Luke 的 porn + hentai 达到 LUKE_THRESHOLD。sexy 仅在明细中返回。
+3. Falconsai 或 Marqo 至少有一个 NSFW 分数达到 NSFW_THRESHOLD。
 
-verdict = NSFW if len(votes) >= 2 else SAFE
-```
-
-`reason` 字段会展示触发的投票：
-
-- 0 票：`"-"`
-- 1 票（被否决）：`"单票忽略: Falconsai=0.99"`，便于日志中观察单点误报的模型
-- ≥ 2 票：`"Marqo=0.68 | NudeNet=FEMALE_BREAST_EXPOSED"`
+其他情况返回 SAFE，reason 为 `-`。历史版本将 sexy 计入 luke_nsfw_score，比较历史分数时请注意口径变化。
 
 ## 环境
 
@@ -54,7 +45,7 @@ Python 已通过 venv 安装在仓库根目录。**始终使用 `./bin/python` �
 |---|---|---|
 | `NSFW_THRESHOLD` | `0.5` | Falconsai / Marqo 的 NSFW 概率阈值 |
 | `NUDENET_DETECT_THRESHOLD` | `0.5` | NudeNet 单个检测框的最低置信度（值越低越敏感，0.3 容易把动漫紧身衣误判） |
-| `LUKE_THRESHOLD` | `0.5` | Luke 模型 `hentai + porn + sexy` 三类概率之和的阈值 |
+| `LUKE_THRESHOLD` | `0.5` | Luke 模型 `porn + hentai` 两类概率之和的阈值 |
 
 例：
 
@@ -94,13 +85,13 @@ curl -s -X POST http://127.0.0.1:8000/audit/image \
 ```json
 {
   "verdict": "NSFW",
-  "reason": "Marqo=0.68 | Luke=0.92(porn=0.81)",
+  "reason": "NudeNet=FEMALE_BREAST_EXPOSED | Luke(porn+hentai)=0.86 | Marqo=0.68",
   "scores": {
     "falconsai_nsfw": 0.0036,
     "marqo_nsfw": 0.6811,
-    "nudenet_top_score": 0.0,
-    "nudenet_labels": [],
-    "luke_nsfw_score": 0.9214,
+    "nudenet_top_score": 0.91,
+    "nudenet_labels": ["FEMALE_BREAST_EXPOSED"],
+    "luke_nsfw_score": 0.8620,
     "luke_scores": {
       "drawings": 0.0021,
       "hentai": 0.0512,
@@ -116,11 +107,11 @@ curl -s -X POST http://127.0.0.1:8000/audit/image \
 字段说明：
 
 - `verdict`：`NSFW` 或 `SAFE`
-- `reason`：触发投票的清单，例如 `Falconsai=0.92 | NudeNet=FEMALE_BREAST_EXPOSED`；`SAFE` 且单票时为 `单票忽略: Falconsai=0.99`；0 票时为 `-`
+- `reason`：NSFW 时列出触发依据，SAFE 时为 `-`。
 - `scores.falconsai_nsfw` / `scores.marqo_nsfw`：两个二分类模型的 NSFW 概率
 - `scores.nudenet_top_score`：NudeNet 命中"暴露部位"中的最高置信度，没命中则为 `0.0`
 - `scores.nudenet_labels`：命中的暴露类别，如 `["FEMALE_BREAST_EXPOSED"]`
-- `scores.luke_nsfw_score`：Luke 模型 `hentai + porn + sexy` 三类概率之和（值越大越像不良内容；与 `LUKE_THRESHOLD` 对比）
+- `scores.luke_nsfw_score`：Luke 模型 `porn + hentai` 两类概率之和（值越大越像不良内容；与 `LUKE_THRESHOLD` 对比）
 - `scores.luke_scores`：Luke 模型 5 个类的完整概率明细，方便做后续分析或调整投票口径
 - `elapsed_ms`：服务端四模型推理总耗时（不含网络 / 文件读取）
 
@@ -129,12 +120,6 @@ NudeNet 监控的暴露类别（在 `app/audit.py:NUDENET_EXPOSED_CLASSES` 中�
 ```
 FEMALE_GENITALIA_EXPOSED, MALE_GENITALIA_EXPOSED,
 FEMALE_BREAST_EXPOSED, BUTTOCKS_EXPOSED, ANUS_EXPOSED
-```
-
-Luke 用于投票的"不良"类别（在 `app/audit.py:LUKE_NSFW_LABELS` 中可改）：
-
-```
-hentai, porn, sexy
 ```
 
 ### 错误响应
@@ -179,11 +164,12 @@ curl -s -o /dev/null -w "HTTP %{http_code}\n" \
 ```
 app/
 ├── __init__.py
+├── images.py     # 图片解码和格式统一
 ├── main.py       # FastAPI 入口、lifespan 加载模型、路由
 ├── models.py     # ModelBundle：四个模型的加载与推理封装
-├── audit.py      # 投票判定 + 阈值（环境变量）
+├── audit.py      # 综合判定 + 阈值（环境变量）
 └── schemas.py    # 请求/响应 Pydantic 结构
-test_nsfw.py      # 离线对比脚本（保留，不参与 API）
+test_nsfw.py      # 离线审计，复用 API 推理逻辑
 pic/              # 测试图片
 ```
 
@@ -191,7 +177,5 @@ pic/              # 测试图片
 
 - **资源**：单进程内存常驻**四个**模型（三个 PyTorch + 一个 ONNX），单机服务起步；多 worker 会成倍占内存。
 - **吞吐**：推理同步阻塞，单机约个位数 QPS，取决于设备（CUDA > MPS > CPU）。
-- **Falconsai 噪音**：粉/红/肉色主导的非裸露图片容易被它单独打高分；2-of-N 投票已经能抑制单点误报，但如果观察日志发现 Falconsai 长期"独投错票零救场"，可以考虑直接把它从投票里摘掉，只保留打分。
-- **NudeNet 阈值**：默认 `0.5` 偏稳；调到 `0.3` 时容易把动漫紧身衣裆部纹理误识为 `FEMALE_GENITALIA_EXPOSED`。
-- **Luke 阈值**：`hentai + porn + sexy` 之和默认 `0.5`。如果业务需要拦截"穿着但暗示"图片（如短裙/泳装写真），可以把阈值降到 `0.3` 或让 Luke 单票即定罪；但会显著拉高误报率，建议先观察日志再调。
-- **覆盖盲区**：露背、透视装、暴力 / 血腥、文字辱骂、未成年人识别都不在当前栈覆盖范围内。
+- **误报和漏报**：分类器仍可能混淆非色情裸露与色情内容。强制要求暴露检测和分类佐证会漏掉部分遮挡、无明显裸露或风格化图片。调整阈值前应使用带标注的正负样本验证。
+- **回归测试**：运行 `./bin/python -m unittest test_audit`，无需下载模型权重。运行 `./bin/python test_nsfw.py` 可在本地对 pic 目录进行四模型测试。

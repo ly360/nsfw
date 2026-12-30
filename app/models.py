@@ -1,4 +1,4 @@
-"""三个 NSFW 模型的加载和推理封装。
+"""四个 NSFW 模型的加载和推理封装。
 
 从 test_nsfw.py 抽取，调整为接受内存中的图片（PIL.Image / bytes）而非文件路径，
 方便在 API 请求中直接处理 UploadFile。
@@ -8,12 +8,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 from PIL import Image
 from nudenet import NudeDetector
 from timm.data import create_transform, resolve_data_config
 from transformers import AutoImageProcessor, AutoModelForImageClassification, ViTImageProcessor
 import timm
+
+from .audit import AuditResult, combine, filter_nudenet
 
 FALCONSAI_MODEL = "Falconsai/nsfw_image_detection"
 MARQO_MODEL = "hf_hub:Marqo/nsfw-image-detection-384"
@@ -102,5 +105,17 @@ class ModelBundle:
         probs = torch.softmax(logits, dim=-1)[0].cpu()
         return {self.luke_model.config.id2label[i].lower(): float(p) for i, p in enumerate(probs)}
 
-    def nudenet_detect(self, image_bytes: bytes) -> list[dict]:
-        return self.nude_detector.detect(image_bytes)
+    def nudenet_detect(self, image: Image.Image) -> list[dict]:
+        # NudeNet 的 ndarray 参数遵循 OpenCV 的 BGR 通道顺序。
+        bgr = np.ascontiguousarray(np.asarray(image)[:, :, ::-1])
+        return self.nude_detector.detect(bgr)
+
+    def audit(self, image: Image.Image) -> AuditResult:
+        nude_top, labels = filter_nudenet(self.nudenet_detect(image))
+        return combine(
+            falc_nsfw=self.falconsai_classify(image).get("nsfw", 0.0),
+            marqo_nsfw=self.marqo_classify(image).get("nsfw", 0.0),
+            nude_top_score=nude_top,
+            nude_labels=labels,
+            luke_scores=self.luke_classify(image),
+        )
